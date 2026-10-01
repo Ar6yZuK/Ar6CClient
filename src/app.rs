@@ -1,12 +1,17 @@
 use std::{
+    borrow::Cow,
     fs::File,
     io::Write,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, LockResult, Mutex, MutexGuard},
 };
 
 use bytes::Bytes;
-use eframe::egui::CentralPanel;
+use eframe::egui::load::BytesPoll;
+use eframe::egui::{
+    CentralPanel, ImageSource, Sense,
+    load::{self},
+};
 use egui_file_dialog::FileDialog;
 use reqwest::header::CONTENT_DISPOSITION;
 use uuid::Uuid;
@@ -21,38 +26,130 @@ pub struct MyApp {
     picking_file: Arc<Mutex<bool>>,
     path_to_saved_file: Arc<Mutex<Option<std::path::PathBuf>>>,
     file_data: Arc<Mutex<Option<Bytes>>>,
+    screenshoter: ScreenshoterView,
+    current_page: Arc<Mutex<PageType>>,
 }
-
-impl Default for MyApp {
-    fn default() -> Self {
-        Self {
-            client: Arc::new(Client::new("http://192.168.1.13:5000")),
-            file_dialog: egui_file_dialog::FileDialog::new()
-				.on_android(|x| x.initial_directory("/sdcard/Download".into())),
-            rt: tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .unwrap(),
-            file_name_to_save: Arc::new(Mutex::new(None)),
-            picking_file: Arc::new(Mutex::new(false)),
-            path_to_saved_file: Arc::new(None.into()),
-            file_data: Arc::new(None.into()),
-        }
-    }
+#[derive(PartialEq)]
+enum PageType {
+    Main,
+    Screenshot,
+}
+pub struct ScreenshoterView {
+    is_loading: Arc<Mutex<bool>>,
+    current: Arc<Mutex<Option<Screenshot>>>,
+    counter: u16,
+}
+struct Screenshot {
+    id: u16,
+    bytes: Arc<[u8]>,
 }
 
 impl eframe::App for MyApp {
     fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
-		let frame = eframe::egui::Frame::default()
-			.inner_margin(eframe::egui::Margin { left: 10, right: 10, top: 25, bottom: 25 }); // margin for better working on android
+        let frame = eframe::egui::Frame::default().inner_margin(eframe::egui::Margin {
+            left: 10,
+            right: 10,
+            top: 25,
+            bottom: 25,
+        }); // margin for better working on android
 
-		CentralPanel::default()
-			.frame(frame)
-			.show(ui, |ui| self.receive_file_from_client_button(ui));
+        CentralPanel::default().frame(frame).show(ui, |ui| {
+            if let Ok(screenshot_loading) = self.screenshoter.is_loading.lock()
+                && *screenshot_loading
+            {
+                ui.request_repaint();
+            }
+
+            let screenshot = Arc::clone(&self.screenshoter.current);
+            if let Ok(mut screenshot_mutex) = screenshot.lock()
+                && let Some(screenshot) = &*screenshot_mutex
+            {
+                let screenshot_uri = format!("{}{}{}", "bytes://", screenshot.id, ".jpeg");
+                let bytes = if let Ok(try_load_bytes) = ui.try_load_bytes(&screenshot_uri) {
+                    let mut result_bytes = None;
+                    match try_load_bytes {
+                        BytesPoll::Ready {
+                            size: _,
+                            bytes,
+                            mime: _,
+                        } => {
+                            // println!("Found cached bytes for id: {}", screenshot.id);
+                            result_bytes = Some(bytes);
+                        }
+                        BytesPoll::Pending { size: _ } => {
+                            println!("Bytes loading for id: {}", screenshot.id);
+                        }
+                    }
+                    result_bytes
+                } else {
+                    println!(
+                        "Load cache bytes error or first load for id: {}",
+                        screenshot.id
+                    );
+                    None
+                };
+
+                let bytes = bytes.unwrap_or_else(|| load::Bytes::Shared(screenshot.bytes.clone()));
+
+                let image_response = ui
+                    .image(ImageSource::Bytes {
+                        uri: Cow::Owned(screenshot_uri),
+                        bytes,
+                    })
+                    .interact(Sense::click());
+
+                let escape_pressed = ui.input(|i| i.key_pressed(eframe::egui::Key::Escape));
+                if escape_pressed {
+                    *screenshot_mutex = None;
+                    if let Ok(mut is_loading) = self.screenshoter.is_loading.lock() {
+                        *is_loading = false;
+                    } // TODO: rewrite to set_atomic
+                    self.current_page.set_atomic(PageType::Main);
+                    ui.forget_all_images();
+                    return;
+                }
+
+                if image_response.clicked() {
+                    ui.forget_all_images(); // Clear previous chached screenshots
+                    self.request_screenshot();
+                };
+                return;
+            }
+
+            self.receive_file_from_client_button(ui);
+
+            if ui.button("Open screenshoter").clicked() {
+                self.request_screenshot();
+            }
+        });
     }
 }
 
 impl MyApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        egui_extras::install_image_loaders(&cc.egui_ctx);
+
+        Self {
+            client: Arc::new(Client::new("http://192.168.1.13:5000")),
+            file_dialog: egui_file_dialog::FileDialog::new()
+                .on_android(|x| x.initial_directory("/sdcard/Download".into())),
+            rt: tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+            file_name_to_save: None.as_new_arc_mutex(),
+            picking_file: false.as_new_arc_mutex(),
+            path_to_saved_file: None.as_new_arc_mutex(),
+            file_data: None.as_new_arc_mutex(),
+            screenshoter: ScreenshoterView {
+                current: None.as_new_arc_mutex(),
+                counter: 0,
+                is_loading: false.as_new_arc_mutex(),
+            },
+            current_page: PageType::Main.as_new_arc_mutex(), // Do not trust this fully
+        }
+    }
+
     fn update_file_dialog(
         file_dialog: &mut FileDialog,
         path_to_saved_file: &Arc<Mutex<Option<PathBuf>>>,
@@ -127,7 +224,7 @@ impl MyApp {
 
                 if let Ok(mut picking_file) = picking_file.lock() {
                     *picking_file = true;
-					// ui.request_repaint(); // TODO: repaint when picked file. for update file_dialog
+                    // ui.request_repaint(); // TODO: repaint when picked file. for update file_dialog
                 }
 
                 Ok(())
@@ -135,20 +232,7 @@ impl MyApp {
 
             self.rt.spawn(async move {
                 let r = f().await;
-                println!(
-                    "{:?}",
-                    match r {
-                        Ok(ok) => {
-                            format!("Ok {:?}", ok)
-                        }
-                        Err(err) => {
-                            err.downcast_ref::<String>()
-                                .cloned()
-                                .or(Some(String::from("Cant downcast error")))
-                                .unwrap()
-                        }
-                    }
-                )
+                show_result(r, "File Received");
             });
         };
 
@@ -161,8 +245,7 @@ impl MyApp {
             self.file_dialog.save_file();
         }
 
-        if let Some(_path_to_saving_file) = MyApp::update_file_dialog(&mut self.file_dialog, &self.path_to_saved_file, ui)
-        {
+        if let Some(_path_to_saving_file) = MyApp::update_file_dialog(&mut self.file_dialog, &self.path_to_saved_file, ui) {
             let path_to_saved_file = Arc::clone(&self.path_to_saved_file);
             let file_data = Arc::clone(&self.file_data);
             self.rt.spawn(async move {
@@ -189,17 +272,135 @@ impl MyApp {
             });
         }
     }
+    fn request_screenshot(&mut self) {
+        println!("Requesting new screenshot");
+        if let Ok(mut is_loading) = self.screenshoter.is_loading.lock() {
+            *is_loading = true;
+        }
+        let screenshot_id = self.screenshoter.counter + 1;
+        self.screenshoter.counter = screenshot_id;
+
+        let screenshot = Arc::clone(&self.screenshoter.current);
+        let client = Arc::clone(&self.client);
+        let is_loading = Arc::clone(&self.screenshoter.is_loading);
+        let current_page = Arc::clone(&self.current_page);
+
+        let request_screenshot = async move || -> anyhow::Result<()> {
+            current_page.set_atomic(PageType::Screenshot); // If any error occur in this method current_page does not change automatically! Do not trust this fully
+            if current_page.is_not_equals(&PageType::Screenshot) {
+                anyhow::bail!("Cancelled by user");
+            }
+            let response = client.invoke_operation(&OperationType(4), None).await?;
+            if current_page.is_not_equals(&PageType::Screenshot) {
+                anyhow::bail!("Cancelled by user");
+            }
+            let response_bytes = response.bytes().await?;
+            if current_page.is_not_equals(&PageType::Screenshot) {
+                anyhow::bail!("Cancelled by user");
+            }
+            let bytes: Arc<[u8]> = Arc::from(response_bytes.as_ref());
+            if let Ok(mut screenshot) = screenshot.lock() {
+                *screenshot = Some(Screenshot {
+                    bytes,
+                    id: screenshot_id,
+                });
+                if let Ok(mut is_loading) = is_loading.lock() {
+                    *is_loading = false;
+                }
+            }
+
+            Ok(())
+        };
+        self.rt.spawn(async move {
+            let r = request_screenshot().await;
+            show_result(r, format!("Screenshot received with id: {screenshot_id}"));
+        });
+    }
+}
+
+fn show_result(r: Result<(), anyhow::Error>, ok_perfix: impl AsRef<str>) {
+    println!(
+        "{:?}",
+        match r {
+            Ok(ok) => format!("{}{:?}", ok_perfix.as_ref(), ok),
+            Err(err) => err
+                .downcast_ref::<String>()
+                .cloned()
+                .or(Some(String::from("Cant downcast error")))
+                .unwrap(),
+        }
+    );
 }
 
 trait FileDialogMyExt {
-	fn on_android<T>(self, execute : T)  -> Self where T: Fn(FileDialog) -> FileDialog;
+    fn on_android<T>(self, execute: T) -> Self
+    where
+        T: Fn(FileDialog) -> FileDialog;
 }
 impl FileDialogMyExt for FileDialog {
-	#[inline]
-	fn on_android<T>(self, #[allow(unused_variables)] execute : T) -> Self where T: Fn(FileDialog) -> FileDialog {
-		#[cfg(target_os = "android")]
-		return execute(self);
-		#[cfg(not(target_os = "android"))]
-		return self;
-	}
+    #[inline]
+    fn on_android<T>(self, #[allow(unused_variables)] execute: T) -> Self
+    where
+        T: Fn(FileDialog) -> FileDialog,
+    {
+        #[cfg(target_os = "android")]
+        return execute(self);
+        #[cfg(not(target_os = "android"))]
+        return self;
+    }
+}
+
+trait MyInto<T> {
+    fn as_new_arc_mutex(self) -> Arc<Mutex<T>>;
+}
+impl<T> MyInto<T> for T {
+    fn as_new_arc_mutex(self) -> Arc<Mutex<T>> {
+        Arc::new(Mutex::new(self))
+    }
+}
+trait IsEquals<T> {
+    fn is_equals(&self, equals_to: T) -> bool;
+    fn is_not_equals(&self, not_equals_to: T) -> bool;
+}
+// impl<T> IsEquals<&T> for Arc<Mutex<T>> where T : for<'a> std::cmp::PartialEq<&'a T> {
+// 	fn is_equals(&self, equals_to: &T) -> bool {
+// 		self.lock().is_ok_and(|x| *x == equals_to)
+// 	}
+
+// 	fn is_not_equals(&self, not_equals_to: &T) -> bool {
+// 		self.lock().is_ok_and(|x| *x != not_equals_to)
+// 	}
+// }
+impl IsEquals<&PageType> for Arc<Mutex<PageType>> {
+    fn is_equals(&self, equals_to: &PageType) -> bool {
+        self.lock().is_equals(equals_to)
+    }
+
+    fn is_not_equals(&self, not_equals_to: &PageType) -> bool {
+        self.lock().is_not_equals(not_equals_to)
+    }
+}
+impl IsEquals<&PageType> for LockResult<MutexGuard<'_, PageType>> {
+    fn is_equals(&self, equals_to: &PageType) -> bool {
+        self.as_ref().is_ok_and(|x| **x == *equals_to)
+    }
+    fn is_not_equals(&self, not_equals_to: &PageType) -> bool {
+        self.as_ref().is_ok_and(|x| **x != *not_equals_to)
+    }
+}
+trait SetAtomic<T> {
+    fn set_atomic(&self, to_set: T);
+}
+
+impl<T> SetAtomic<T> for Arc<Mutex<T>> {
+    #[track_caller]
+	fn set_atomic(&self, to_set: T) {
+		*self.lock().unwrap() = to_set;
+        // if let Ok(mut lock) = self.lock() {
+        //     *lock = to_set;
+        // }
+        // else {
+        // TODO: Log lock error
+        // }
+    }
 }

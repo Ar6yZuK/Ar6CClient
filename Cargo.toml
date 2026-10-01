@@ -1,6 +1,6 @@
 [package]
 name = "Ar6CClient"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [profile.dev]
@@ -10,7 +10,7 @@ edition = "2024"
 min_sdk_version = 29
 target_sdk_version = 36
 
-[package.metadata.android.signing.release]
+# [package.metadata.android.signing.release] # debug mode is not build if not comment this line
 # uncomment for working
 # path = "" # use your own key for signing apk in release mode
 # keystore_password = "" # use your own password for signing apk in release mode
@@ -37,6 +37,9 @@ bytes = "1.12.1"
 anyhow = "1.0.104"
 tokio = { version = "1.53.1", features = ["full"] }
 content_disposition = "0.4"
+# for images
+egui_extras = { version = "0.36", features = ["all_loaders"] }
+image = { version = "0.25", features = ["default-formats", "png", "jpeg", "gif", "webp"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = "0.6.1" # For android

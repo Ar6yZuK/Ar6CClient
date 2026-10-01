@@ -10,6 +10,6 @@ async fn main() -> eframe::Result {
     eframe::run_native(
         "Ar6CClient",
         native_options,
-        Box::new(|_ctx| Ok(Box::new(app::MyApp::default()))),
+        Box::new(|ctx| Ok(Box::new(app::MyApp::new(ctx)))),
     )
 }
