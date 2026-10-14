@@ -1,6 +1,6 @@
 use eframe::NativeOptions;
 
-mod app;
+pub mod app;
 pub mod client;
 
 #[tokio::main]

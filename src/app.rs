@@ -7,10 +7,12 @@ use std::{
 };
 
 use bytes::Bytes;
-use eframe::egui::load::BytesPoll;
 use eframe::egui::{
-    CentralPanel, ImageSource, Sense,
-    load::{self},
+    CentralPanel, ImageSource, Sense, load::{self},
+};
+use eframe::egui::{
+    ImageSize,
+    load::{BytesPoll, LoadError},
 };
 use egui_file_dialog::FileDialog;
 use reqwest::header::CONTENT_DISPOSITION;
@@ -64,8 +66,16 @@ impl eframe::App for MyApp {
             if let Ok(mut screenshot_mutex) = screenshot.lock()
                 && let Some(screenshot) = &*screenshot_mutex
             {
-                let screenshot_uri = format!("{}{}{}", "bytes://", screenshot.id, ".jpeg");
-                let bytes = if let Ok(try_load_bytes) = ui.try_load_bytes(&screenshot_uri) {
+                let screenshot_uri = get_image_uri(screenshot.id);
+                let bytes = if ui
+                    .try_load_texture(
+                        &screenshot_uri,
+                        Default::default(),
+                        ImageSize::default().hint(ui.available_size(), ui.pixels_per_point()),
+                    )
+                    .is_ok_and(|x| x.is_ready())
+                    && let Ok(try_load_bytes) = ui.try_load_bytes(&screenshot_uri)
+                {
                     let mut result_bytes = None;
                     match try_load_bytes {
                         BytesPoll::Ready {
@@ -77,7 +87,7 @@ impl eframe::App for MyApp {
                             result_bytes = Some(bytes);
                         }
                         BytesPoll::Pending { size: _ } => {
-                            println!("Bytes loading for id: {}", screenshot.id);
+                            println!("Bytes loading for id(never happened1): {}", screenshot.id);
                         }
                     }
                     result_bytes
@@ -89,14 +99,72 @@ impl eframe::App for MyApp {
                     None
                 };
 
-                let bytes = bytes.unwrap_or_else(|| load::Bytes::Shared(screenshot.bytes.clone()));
+                let mut screenshot_uri = screenshot_uri;
+                let bytes = if let Some(bytes) = bytes {
+                    Some(bytes)
+                } else {
+                    // if current image isnt cached show previous and cache current
+                    if let Err(bytes_error) = ui.try_load_bytes(&screenshot_uri) && matches!(bytes_error, LoadError::Loading { 0: _ })
+                    {
+                        // do not cached previous
+                        println!("Caching screenshot: {}", screenshot.id);
+                        ui.include_bytes(screenshot_uri.clone(), screenshot.bytes.clone());
+                    }
 
-                let image_response = ui
-                    .image(ImageSource::Bytes {
-                        uri: Cow::Owned(screenshot_uri),
-                        bytes,
-                    })
-                    .interact(Sense::click());
+                    let previous_screenshot_id = screenshot.id - 1;
+                    if previous_screenshot_id == 0 {
+                        // first screenshot request
+                        screenshot_uri = get_image_uri(0);
+                        Some(load::Bytes::Static(include_bytes!("assets/loading_screenshot.gif")))
+                    } else {
+                        screenshot_uri = get_image_uri(previous_screenshot_id);
+                        if let Ok(bytes) = ui.try_load_bytes(&screenshot_uri) {
+                            match bytes {
+                                BytesPoll::Ready {
+                                    size: _,
+                                    bytes,
+                                    mime: _,
+                                } => {
+                                    println!(
+                                        "Showing previous screenshot: {}",
+                                        previous_screenshot_id
+                                    );
+									ui.spinner(); // screenshot loading indicator
+                                    Some(bytes)
+                                }
+                                BytesPoll::Pending { size: _ } => {
+                                    println!(
+                                        "Bytes loading for id(never happened2): {}",
+                                        previous_screenshot_id
+                                    );
+                                    None
+                                }
+                            }
+                        } else {
+                            println!(
+                                "Cant find previous cached image for: {}",
+                                previous_screenshot_id
+                            );
+                            None
+                        }
+                    }
+                };
+
+                if let Some(bytes) = bytes {
+                    println!("printing: {}", screenshot_uri);
+                    let image_response = ui.image(ImageSource::Bytes {
+                            uri: Cow::Owned(screenshot_uri),
+                            bytes,
+                        })
+                        .interact(Sense::click());
+
+                    if image_response.clicked() {
+                        // ui.forget_all_images(); // Clear previous chached screenshots
+                        self.request_screenshot();
+                    };
+                } else {
+                    ui.label("Some error occured or cache expired");
+                };
 
                 let escape_pressed = ui.input(|i| i.key_pressed(eframe::egui::Key::Escape));
                 if escape_pressed {
@@ -109,10 +177,6 @@ impl eframe::App for MyApp {
                     return;
                 }
 
-                if image_response.clicked() {
-                    ui.forget_all_images(); // Clear previous chached screenshots
-                    self.request_screenshot();
-                };
                 return;
             }
 
@@ -125,12 +189,16 @@ impl eframe::App for MyApp {
     }
 }
 
+fn get_image_uri(screenshot_id: u16) -> String {
+    format!("{}{}{}", "bytes://", screenshot_id, ".jpeg")
+}
+
 impl MyApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
 
         Self {
-            client: Arc::new(Client::new("http://192.168.1.13:5000")),
+            client: Arc::new(Client::new("http://192.168.1.13:5000")), // Your server address here(Ar6CServer)
             file_dialog: egui_file_dialog::FileDialog::new()
                 .on_android(|x| x.initial_directory("/sdcard/Download".into())),
             rt: tokio::runtime::Builder::new_multi_thread()
@@ -394,8 +462,8 @@ trait SetAtomic<T> {
 
 impl<T> SetAtomic<T> for Arc<Mutex<T>> {
     #[track_caller]
-	fn set_atomic(&self, to_set: T) {
-		*self.lock().unwrap() = to_set;
+    fn set_atomic(&self, to_set: T) {
+        *self.lock().unwrap() = to_set;
         // if let Ok(mut lock) = self.lock() {
         //     *lock = to_set;
         // }

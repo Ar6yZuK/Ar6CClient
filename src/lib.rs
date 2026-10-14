@@ -2,7 +2,7 @@
 use jni::{JavaVM, objects::JObject};
 
 pub mod App;
-mod app;
+pub mod app;
 mod client;
 
 #[cfg(target_os = "android")]
