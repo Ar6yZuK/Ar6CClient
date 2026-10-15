@@ -8,7 +8,7 @@ use std::{
 
 use bytes::Bytes;
 use eframe::egui::{
-    CentralPanel, ImageSource, Sense, load::{self},
+    CentralPanel, ImageSource, Sense, Spinner, load::{self},
 };
 use eframe::egui::{
     ImageSize,
@@ -56,17 +56,11 @@ impl eframe::App for MyApp {
         }); // margin for better working on android
 
         CentralPanel::default().frame(frame).show(ui, |ui| {
-            if let Ok(screenshot_loading) = self.screenshoter.is_loading.lock()
-                && *screenshot_loading
-            {
-                ui.request_repaint();
-            }
-
             let screenshot = Arc::clone(&self.screenshoter.current);
-            if let Ok(mut screenshot_mutex) = screenshot.lock()
-                && let Some(screenshot) = &*screenshot_mutex
-            {
-                let screenshot_uri = get_image_uri(screenshot.id);
+            if let Ok(mut screenshot_mutex) = screenshot.lock() && let Some(screenshot) = &*screenshot_mutex {
+				let mut show_loading_spinner = false;
+				
+				let screenshot_uri = get_image_uri(screenshot.id);
                 let bytes = if ui
                     .try_load_texture(
                         &screenshot_uri,
@@ -92,6 +86,7 @@ impl eframe::App for MyApp {
                     }
                     result_bytes
                 } else {
+					show_loading_spinner = true;
                     println!(
                         "Load cache bytes error or first load for id: {}",
                         screenshot.id
@@ -112,8 +107,8 @@ impl eframe::App for MyApp {
                     }
 
                     let previous_screenshot_id = screenshot.id - 1;
-                    if previous_screenshot_id == 0 {
-                        // first screenshot request
+                    if previous_screenshot_id == 0 { // if first screenshot request
+						show_loading_spinner = false;
                         screenshot_uri = get_image_uri(0);
                         Some(load::Bytes::Static(include_bytes!("assets/loading_screenshot.gif")))
                     } else {
@@ -129,8 +124,8 @@ impl eframe::App for MyApp {
                                         "Showing previous screenshot: {}",
                                         previous_screenshot_id
                                     );
-									ui.spinner(); // screenshot loading indicator
-                                    Some(bytes)
+									show_loading_spinner = true;
+									Some(bytes)
                                 }
                                 BytesPoll::Pending { size: _ } => {
                                     println!(
@@ -157,6 +152,14 @@ impl eframe::App for MyApp {
                             bytes,
                         })
                         .interact(Sense::click());
+					if show_loading_spinner {
+						let spinner = Spinner::new();
+						let slider_size = ui.style().spacing.interact_size.y;
+						let image_right_top = image_response.interact_rect.right_top();
+						let slider_left = image_right_top.x - slider_size;
+						let slider_bottom = image_right_top.y - slider_size;
+					    spinner.paint_at(ui, eframe::egui::Rect { min: eframe::egui::Pos2 { x: slider_left, y: slider_bottom }, max: image_right_top }); // screenshot loading indicator            
+					}
 
                     if image_response.clicked() {
                         // ui.forget_all_images(); // Clear previous chached screenshots
@@ -189,6 +192,7 @@ impl eframe::App for MyApp {
     }
 }
 
+#[inline]
 fn get_image_uri(screenshot_id: u16) -> String {
     format!("{}{}{}", "bytes://", screenshot_id, ".jpeg")
 }
@@ -198,7 +202,7 @@ impl MyApp {
         egui_extras::install_image_loaders(&cc.egui_ctx);
 
         Self {
-            client: Arc::new(Client::new("http://192.168.1.13:5000")), // Your server address here(Ar6CServer)
+            client: Arc::new(Client::new("http://192.168.1.10:5000")), // Your server address here(Ar6CServer)
             file_dialog: egui_file_dialog::FileDialog::new()
                 .on_android(|x| x.initial_directory("/sdcard/Download".into())),
             rt: tokio::runtime::Builder::new_multi_thread()
