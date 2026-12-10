@@ -4,10 +4,11 @@ version = 4
 
 [[package]]
 name = "Ar6CClient"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "android-activity",
  "anyhow",
+ "base64 0.23.1",
  "bytes",
  "content_disposition",
  "eframe",

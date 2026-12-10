@@ -1,6 +1,6 @@
 [package]
 name = "Ar6CClient"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 
 [profile.dev]
@@ -24,6 +24,10 @@ uses_cleartext_traffic = true # for http protocol(not https)
 [[package.metadata.android.uses_permission]]
 name = "android.permission.INTERNET"
 
+# for read local file and send to server
+[[package.metadata.android.uses_permission]]
+name = "android.permission.MANAGE_EXTERNAL_STORAGE"
+
 [dependencies]
 eframe = { version = "0.36", default-features = false, features = ["default_fonts", "persistence", "glow"] } # make sure its compares with default eframe only with adding android-native-activity
 egui-file-dialog = "0.15"
@@ -37,6 +41,7 @@ bytes = "1.12.1"
 anyhow = "1.0.104"
 tokio = { version = "1.53.1", features = ["full"] }
 content_disposition = "0.4"
+base64 = "0.23.1"
 # for images
 egui_extras = { version = "0.36", features = ["all_loaders"] }
 image = { version = "0.25", features = ["default-formats", "png", "jpeg", "gif", "webp"] }

@@ -10,13 +10,13 @@ mod client;
 fn android_main(app: android_activity::AndroidApp) {
     let mut native_options = eframe::NativeOptions::default();
     hide_navigation_bar(&app);
-    native_options.persistence_path = Some("/sdcard/".into());
+    native_options.persistence_path = app.internal_data_path().map(|dir| dir.join("app.ron"));
     native_options.android_app = Some(app);
 
     let run_result = eframe::run_native(
         "Ar6CClient",
         native_options,
-        Box::new(|ctx| Ok(Box::new(app::MyApp::new(ctx)))),
+        Box::new(|ctx| { request_all_files_access()?; Ok(Box::new(app::MyApp::new(ctx))) }),
     );
     println!("run_native exited: {:?}", run_result);
 }
@@ -27,6 +27,7 @@ fn android_main(app: android_activity::AndroidApp) {
 //     // Initialization code here
 // }
 
+// TODO: Change unwrap to error handling
 #[cfg(target_os = "android")]
 pub fn hide_navigation_bar(app: &android_activity::AndroidApp) {
     let vm_ptr = app.vm_as_ptr();
@@ -108,4 +109,79 @@ pub fn hide_navigation_bar(app: &android_activity::AndroidApp) {
         )
         .expect("Failed to set old system UI visibility");
     }
+}
+
+// FOR SENDING FILES TO SERVER
+#[cfg(target_os = "android")]
+pub fn request_all_files_access() -> anyhow::Result<()> {
+    use jni::{objects::{JObject, JValue}, JavaVM};
+
+    let ctx = ndk_context::android_context();
+    let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) }?;
+    let activity = unsafe { JObject::from_raw(ctx.context().cast()) };
+    let mut env = vm.attach_current_thread()?;
+
+    // 1. Check if Environment.isExternalStorageManager() is already true
+    let environment_class = env.find_class("android/os/Environment")?;
+    let is_manager = env.call_static_method(
+        &environment_class,
+        "isExternalStorageManager",
+        "()Z",
+        &[]
+    )?.z()?;
+
+    if is_manager {
+        println!("We already have raw filesystem access!");
+        return Ok(());
+    }
+
+    // 2. Get the app's package name
+    let package_name = env.call_method(
+        &activity,
+        "getPackageName",
+        "()Ljava/lang/String;",
+        &[]
+    )?.l()?;
+    let package_name_str: String = env.get_string((&package_name).into())?.into();
+
+    // 3. Create Uri: package:<your.app.package>
+    let uri_string = env.new_string(format!("package:{}", package_name_str))?;
+    let uri_class = env.find_class("android/net/Uri")?;
+    let uri = env.call_static_method(
+        uri_class,
+        "parse",
+        "(Ljava/lang/String;)Landroid/net/Uri;",
+        &[JValue::Object(&uri_string)]
+    )?.l()?;
+
+    // 4. Create Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, uri)
+    let intent_class = env.find_class("android/content/Intent")?;
+    let action_manage = env.new_string("android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION")?;
+
+
+    let intent = env.new_object(
+        &intent_class,
+        "(Ljava/lang/String;Landroid/net/Uri;)V",
+        &[JValue::Object(&action_manage), JValue::Object(&uri)],
+    )?;
+
+    // ---> ADD THIS BLOCK <---
+    // intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+    env.call_method(
+        &intent,
+        "addFlags",
+        "(I)Landroid/content/Intent;",
+        &[jni::objects::JValue::Int(0x10000000)],
+    )?;
+    // -------------------------
+
+    // 5. Launch the settings screen
+    env.call_method(
+        &activity,
+        "startActivity",
+        "(Landroid/content/Intent;)V",
+        &[JValue::Object(&intent)],
+    )?;
+
+	Ok(())
 }

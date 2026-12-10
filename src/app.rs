@@ -1,210 +1,178 @@
 use std::{
-    borrow::Cow,
     fs::File,
     io::Write,
+    net::IpAddr,
     path::PathBuf,
-    sync::{Arc, LockResult, Mutex, MutexGuard},
+    sync::{Arc, Mutex},
 };
 
+use base64::Engine;
 use bytes::Bytes;
-use eframe::egui::{
-    CentralPanel, ImageSource, Sense, Spinner, load::{self},
-};
-use eframe::egui::{
-    ImageSize,
-    load::{BytesPoll, LoadError},
-};
+use eframe::egui::{self, CentralPanel, ColorImage, Panel, TextureHandle};
 use egui_file_dialog::FileDialog;
 use reqwest::header::CONTENT_DISPOSITION;
+use serde_json::json;
+use tokio::{sync::oneshot, task::AbortHandle};
 use uuid::Uuid;
 
 use super::client::{Client, types::OperationType};
 
+const DEFAULT_SERVER_URL: &str = "http://192.168.1.13:5000";
+const SERVER_URL_KEY: &str = "server_url";
+
 pub struct MyApp {
-    client: Arc<Client>,
-    file_dialog: egui_file_dialog::FileDialog,
+    client: Client,
+    settings_open: bool,
+    server_address_input: String,
+    server_address_error: Option<&'static str>,
+    file_dialog: FileDialog,
     rt: tokio::runtime::Runtime,
     file_name_to_save: Arc<Mutex<Option<String>>>,
     picking_file: Arc<Mutex<bool>>,
     path_to_saved_file: Arc<Mutex<Option<std::path::PathBuf>>>,
     file_data: Arc<Mutex<Option<Bytes>>>,
     screenshoter: ScreenshoterView,
-    current_page: Arc<Mutex<PageType>>,
+    file_sender: FileSenderView,
+    current_page: PageType,
+}
+
+struct FileSenderView {
+    file_dialog: FileDialog,
+    errors: Arc<Mutex<Vec<String>>>,
+    infos: Arc<Mutex<Vec<String>>>,
 }
 #[derive(PartialEq)]
 enum PageType {
     Main,
     Screenshot,
 }
-pub struct ScreenshoterView {
-    is_loading: Arc<Mutex<bool>>,
-    current: Arc<Mutex<Option<Screenshot>>>,
-    counter: u16,
+#[derive(Default)]
+struct ScreenshoterView {
+    texture: Option<TextureHandle>,
+    pending: Option<ScreenshotRequest>,
+    error: Option<String>,
 }
-struct Screenshot {
-    id: u16,
-    bytes: Arc<[u8]>,
+
+struct ScreenshotRequest {
+    result: oneshot::Receiver<anyhow::Result<ColorImage>>,
+    task: AbortHandle,
 }
 
 impl eframe::App for MyApp {
-    fn ui(&mut self, ui: &mut eframe::egui::Ui, _frame: &mut eframe::Frame) {
-        let frame = eframe::egui::Frame::default().inner_margin(eframe::egui::Margin {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        storage.set_string(SERVER_URL_KEY, self.client.baseurl.clone());
+    }
+
+    fn ui(&mut self, ui: &mut eframe::egui::Ui, frame: &mut eframe::Frame) {
+        let panel_frame = eframe::egui::Frame::default().inner_margin(eframe::egui::Margin {
             left: 10,
             right: 10,
             top: 25,
             bottom: 25,
         }); // margin for better working on android
 
-        CentralPanel::default().frame(frame).show(ui, |ui| {
-            let screenshot = Arc::clone(&self.screenshoter.current);
-            if let Ok(mut screenshot_mutex) = screenshot.lock() && let Some(screenshot) = &*screenshot_mutex {
-				let mut show_loading_spinner = false;
-				
-				let screenshot_uri = get_image_uri(screenshot.id);
-                let bytes = if ui
-                    .try_load_texture(
-                        &screenshot_uri,
-                        Default::default(),
-                        ImageSize::default().hint(ui.available_size(), ui.pixels_per_point()),
-                    )
-                    .is_ok_and(|x| x.is_ready())
-                    && let Ok(try_load_bytes) = ui.try_load_bytes(&screenshot_uri)
-                {
-                    let mut result_bytes = None;
-                    match try_load_bytes {
-                        BytesPoll::Ready {
-                            size: _,
-                            bytes,
-                            mime: _,
-                        } => {
-                            // println!("Found cached bytes for id: {}", screenshot.id);
-                            result_bytes = Some(bytes);
-                        }
-                        BytesPoll::Pending { size: _ } => {
-                            println!("Bytes loading for id(never happened1): {}", screenshot.id);
-                        }
-                    }
-                    result_bytes
-                } else {
-					show_loading_spinner = true;
-                    println!(
-                        "Load cache bytes error or first load for id: {}",
-                        screenshot.id
-                    );
-                    None
-                };
+        if self.current_page == PageType::Screenshot {
+            self.show_screenshot_page(ui, panel_frame);
+            self.show_settings(ui.ctx(), frame);
+            return;
+        }
 
-                let mut screenshot_uri = screenshot_uri;
-                let bytes = if let Some(bytes) = bytes {
-                    Some(bytes)
-                } else {
-                    // if current image isnt cached show previous and cache current
-                    if let Err(bytes_error) = ui.try_load_bytes(&screenshot_uri) && matches!(bytes_error, LoadError::Loading { 0: _ })
-                    {
-                        // do not cached previous
-                        println!("Caching screenshot: {}", screenshot.id);
-                        ui.include_bytes(screenshot_uri.clone(), screenshot.bytes.clone());
-                    }
+        CentralPanel::default().frame(panel_frame).show(ui, |ui| {
+            if ui.button("Settings").clicked() {
+                self.open_settings();
+            }
 
-                    let previous_screenshot_id = screenshot.id - 1;
-                    if previous_screenshot_id == 0 { // if first screenshot request
-						show_loading_spinner = false;
-                        screenshot_uri = get_image_uri(0);
-                        Some(load::Bytes::Static(include_bytes!("assets/loading_screenshot.gif")))
-                    } else {
-                        screenshot_uri = get_image_uri(previous_screenshot_id);
-                        if let Ok(bytes) = ui.try_load_bytes(&screenshot_uri) {
-                            match bytes {
-                                BytesPoll::Ready {
-                                    size: _,
-                                    bytes,
-                                    mime: _,
-                                } => {
-                                    println!(
-                                        "Showing previous screenshot: {}",
-                                        previous_screenshot_id
-                                    );
-									show_loading_spinner = true;
-									Some(bytes)
-                                }
-                                BytesPoll::Pending { size: _ } => {
-                                    println!(
-                                        "Bytes loading for id(never happened2): {}",
-                                        previous_screenshot_id
-                                    );
-                                    None
+            if let Ok(errors) = self.file_sender.errors.lock() {
+                ui.colored_label(egui::Color32::RED, errors.join("|"));
+            }
+            if let Ok(infos) = self.file_sender.infos.lock() {
+                ui.label(infos.join("|"));
+            }
+
+            self.file_sender.file_dialog.update(ui);
+            if ui.button("Send file").clicked() {
+                self.file_sender.errors.process_atomic(|errors| errors.clear());
+                self.file_sender.infos.process_atomic(|infos| infos.clear());
+                self.file_sender.file_dialog.pick_multiple();
+            }
+            if let Some(files_to_send) = self.file_sender.file_dialog.take_picked_multiple() {
+                let errors = Arc::clone(&self.file_sender.errors);
+                let infos = Arc::clone(&self.file_sender.infos);
+                let client = self.client.clone();
+                let ctx = ui.ctx().clone();
+
+                self.rt.spawn(async move {
+                    for path in files_to_send {
+                        let file_name = path
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or_else(|| path.to_str().unwrap_or_default());
+                        match std::fs::read(&path) {
+                            Ok(read) => {
+                                let value = json!({
+                                    "Type": "System.Byte[], System.Private.CoreLib, Version=10.0.0.0, Culture=neutral, PublicKeyToken=7cec85d7bea7798e",
+                                    "Value": base64::engine::general_purpose::STANDARD.encode(&read)
+                                });
+                                let result = client
+                                    .invoke_operation_v2(
+                                        "LoadFileIntoServerOperation",
+                                        Some(&crate::client::types::OperationValue(
+                                            value.as_object().unwrap().clone(),
+                                        )),
+                                    )
+                                    .await;
+                                match result {
+                                    Ok(_) => {
+                                        println!("Success file sent: {} {} bytes", file_name, read.len());
+                                        infos.process_atomic(|infos| infos.push(format!("Successfully sent: {file_name}")));
+                                    }
+                                    Err(err) => {
+                                        println!("File not sent with error: {err}");
+                                        if let Ok(mut errors) = errors.lock() {
+                                            errors.push(format!("Failed to send: {err}"));
+                                        }
+                                    }
                                 }
                             }
-                        } else {
-                            println!(
-                                "Cant find previous cached image for: {}",
-                                previous_screenshot_id
-                            );
-                            None
+                            Err(err) => {
+                                if let Ok(mut errors) = errors.lock() {
+                                    errors.push(err.to_string());
+                                }
+                                println!("Error when read file {file_name}: {err}");
+                            }
                         }
                     }
-                };
-
-                if let Some(bytes) = bytes {
-                    println!("printing: {}", screenshot_uri);
-                    let image_response = ui.image(ImageSource::Bytes {
-                            uri: Cow::Owned(screenshot_uri),
-                            bytes,
-                        })
-                        .interact(Sense::click());
-					if show_loading_spinner {
-						let spinner = Spinner::new();
-						let slider_size = ui.style().spacing.interact_size.y;
-						let image_right_top = image_response.interact_rect.right_top();
-						let slider_left = image_right_top.x - slider_size;
-						let slider_bottom = image_right_top.y - slider_size;
-					    spinner.paint_at(ui, eframe::egui::Rect { min: eframe::egui::Pos2 { x: slider_left, y: slider_bottom }, max: image_right_top }); // screenshot loading indicator            
-					}
-
-                    if image_response.clicked() {
-                        // ui.forget_all_images(); // Clear previous chached screenshots
-                        self.request_screenshot();
-                    };
-                } else {
-                    ui.label("Some error occured or cache expired");
-                };
-
-                let escape_pressed = ui.input(|i| i.key_pressed(eframe::egui::Key::Escape));
-                if escape_pressed {
-                    *screenshot_mutex = None;
-                    if let Ok(mut is_loading) = self.screenshoter.is_loading.lock() {
-                        *is_loading = false;
-                    } // TODO: rewrite to set_atomic
-                    self.current_page.set_atomic(PageType::Main);
-                    ui.forget_all_images();
-                    return;
-                }
-
-                return;
+                    println!("End files send");
+                    ctx.request_repaint();
+                });
             }
 
             self.receive_file_from_client_button(ui);
 
             if ui.button("Open screenshoter").clicked() {
-                self.request_screenshot();
+                self.current_page = PageType::Screenshot;
+                self.request_screenshot(ui.ctx());
+                ui.request_repaint();
             }
         });
+        self.show_settings(ui.ctx(), frame);
     }
-}
-
-#[inline]
-fn get_image_uri(screenshot_id: u16) -> String {
-    format!("{}{}{}", "bytes://", screenshot_id, ".jpeg")
 }
 
 impl MyApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        egui_extras::install_image_loaders(&cc.egui_ctx);
+        let server_url = cc
+            .storage
+            .and_then(|storage| storage.get_string(SERVER_URL_KEY))
+            .and_then(|address| parse_server_address(&address).ok())
+            .unwrap_or_else(|| DEFAULT_SERVER_URL.to_owned());
 
         Self {
-            client: Arc::new(Client::new("http://192.168.1.10:5000")), // Your server address here(Ar6CServer)
-            file_dialog: egui_file_dialog::FileDialog::new()
-                .on_android(|x| x.initial_directory("/sdcard/Download".into())),
+            client: Client::new(&server_url),
+            settings_open: false,
+            server_address_input: server_url,
+            server_address_error: None,
+            file_dialog: FileDialog::new().with_default_path(),
             rt: tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
@@ -213,12 +181,61 @@ impl MyApp {
             picking_file: false.as_new_arc_mutex(),
             path_to_saved_file: None.as_new_arc_mutex(),
             file_data: None.as_new_arc_mutex(),
-            screenshoter: ScreenshoterView {
-                current: None.as_new_arc_mutex(),
-                counter: 0,
-                is_loading: false.as_new_arc_mutex(),
+            screenshoter: ScreenshoterView::default(),
+            current_page: PageType::Main,
+            file_sender: FileSenderView {
+                file_dialog: FileDialog::new().with_default_path(),
+                errors: Vec::new().as_new_arc_mutex(),
+                infos: Vec::new().as_new_arc_mutex(),
             },
-            current_page: PageType::Main.as_new_arc_mutex(), // Do not trust this fully
+        }
+    }
+
+    fn open_settings(&mut self) {
+        if !self.settings_open {
+            self.server_address_input = self.client.baseurl.clone();
+            self.server_address_error = None;
+            self.settings_open = true;
+        }
+    }
+
+    fn show_settings(&mut self, ctx: &eframe::egui::Context, frame: &mut eframe::Frame) {
+        if !self.settings_open {
+            return;
+        }
+
+        let mut applied = false;
+        eframe::egui::Window::new("Settings")
+            .open(&mut self.settings_open)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label("Server IP address");
+                if ui
+                    .text_edit_singleline(&mut self.server_address_input)
+                    .changed()
+                {
+                    self.server_address_error = None;
+                }
+                ui.label("An IP by itself uses port 5000.");
+                if ui.button("Apply").clicked() {
+                    match parse_server_address(&self.server_address_input) {
+                        Ok(address) => {
+                            self.client.baseurl = address;
+                            applied = true;
+                        }
+                        Err(error) => self.server_address_error = Some(error),
+                    }
+                }
+                if let Some(error) = self.server_address_error {
+                    ui.colored_label(eframe::egui::Color32::RED, error);
+                }
+            });
+        if applied {
+            if let Some(storage) = frame.storage_mut() {
+                eframe::App::save(self, storage);
+                storage.flush();
+            }
+            self.settings_open = false;
         }
     }
 
@@ -251,7 +268,7 @@ impl MyApp {
         }
 
         if ui.button("Receive file from server").clicked() {
-            let client = Arc::clone(&self.client);
+            let client = self.client.clone();
             let file_name_to_save = Arc::clone(&self.file_name_to_save);
             let picking_file = Arc::clone(&self.picking_file);
             let file_data = Arc::clone(&self.file_data);
@@ -317,7 +334,9 @@ impl MyApp {
             self.file_dialog.save_file();
         }
 
-        if let Some(_path_to_saving_file) = MyApp::update_file_dialog(&mut self.file_dialog, &self.path_to_saved_file, ui) {
+        if let Some(_path_to_saving_file) =
+            MyApp::update_file_dialog(&mut self.file_dialog, &self.path_to_saved_file, ui)
+        {
             let path_to_saved_file = Arc::clone(&self.path_to_saved_file);
             let file_data = Arc::clone(&self.file_data);
             self.rt.spawn(async move {
@@ -344,49 +363,187 @@ impl MyApp {
             });
         }
     }
-    fn request_screenshot(&mut self) {
-        println!("Requesting new screenshot");
-        if let Ok(mut is_loading) = self.screenshoter.is_loading.lock() {
-            *is_loading = true;
+    fn show_screenshot_page(&mut self, ui: &mut egui::Ui, frame: egui::Frame) {
+        let mut go_back = !self.settings_open && ui.input(|i| i.key_pressed(egui::Key::Escape));
+        Panel::right("screenshot_controls")
+            .exact_size(68.0)
+            .resizable(false)
+            .frame(frame)
+            .show(ui, |ui| {
+                go_back |= ui.small_button("Back").clicked();
+                if ui.small_button("Settings").clicked() {
+                    self.open_settings();
+                }
+            });
+
+        if go_back {
+            if let Some(request) = self.screenshoter.pending.take() {
+                request.task.abort();
+            }
+            self.screenshoter = ScreenshoterView::default();
+            self.current_page = PageType::Main;
+            ui.request_repaint();
+            return;
         }
-        let screenshot_id = self.screenshoter.counter + 1;
-        self.screenshoter.counter = screenshot_id;
 
-        let screenshot = Arc::clone(&self.screenshoter.current);
-        let client = Arc::clone(&self.client);
-        let is_loading = Arc::clone(&self.screenshoter.is_loading);
-        let current_page = Arc::clone(&self.current_page);
+        if let Some(request) = &mut self.screenshoter.pending {
+            let result = match request.result.try_recv() {
+                Ok(result) => Some(result),
+                Err(oneshot::error::TryRecvError::Empty) => None,
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    Some(Err(anyhow::anyhow!("Screenshot request stopped.")))
+                }
+            };
+            if let Some(result) = result {
+                self.screenshoter.pending = None;
+                match result {
+                    Ok(image) => {
+                        let options = egui::TextureOptions::LINEAR;
+                        if let Some(texture) = &mut self.screenshoter.texture {
+                            texture.set(image, options);
+                        } else {
+                            self.screenshoter.texture =
+                                Some(ui.ctx().load_texture("screenshot", image, options));
+                        }
+                    }
+                    Err(error) => self.screenshoter.error = Some(error.to_string()),
+                }
+            }
+        }
 
-        let request_screenshot = async move || -> anyhow::Result<()> {
-            current_page.set_atomic(PageType::Screenshot); // If any error occur in this method current_page does not change automatically! Do not trust this fully
-            if current_page.is_not_equals(&PageType::Screenshot) {
-                anyhow::bail!("Cancelled by user");
-            }
-            let response = client.invoke_operation(&OperationType(4), None).await?;
-            if current_page.is_not_equals(&PageType::Screenshot) {
-                anyhow::bail!("Cancelled by user");
-            }
-            let response_bytes = response.bytes().await?;
-            if current_page.is_not_equals(&PageType::Screenshot) {
-                anyhow::bail!("Cancelled by user");
-            }
-            let bytes: Arc<[u8]> = Arc::from(response_bytes.as_ref());
-            if let Ok(mut screenshot) = screenshot.lock() {
-                *screenshot = Some(Screenshot {
-                    bytes,
-                    id: screenshot_id,
-                });
-                if let Ok(mut is_loading) = is_loading.lock() {
-                    *is_loading = false;
+        CentralPanel::default().frame(frame).show(ui, |ui| {
+            if let Some(error) = &self.screenshoter.error {
+                ui.colored_label(egui::Color32::RED, error);
+                if ui.button("Retry").clicked() {
+                    self.request_screenshot(ui.ctx());
                 }
             }
 
-            Ok(())
-        };
-        self.rt.spawn(async move {
-            let r = request_screenshot().await;
-            show_result(r, format!("Screenshot received with id: {screenshot_id}"));
+            if let Some(texture) = &self.screenshoter.texture {
+                let response = ui.add(
+                    egui::Image::from_texture(texture)
+                        .max_size(ui.available_size())
+                        .sense(egui::Sense::click()),
+                );
+                if response.clicked() {
+                    self.request_screenshot(ui.ctx());
+                }
+                if self.screenshoter.pending.is_some() {
+                    let size = egui::vec2(18.0, 18.0);
+                    let rect = egui::Rect::from_min_size(
+                        response.rect.right_top() - egui::vec2(size.x, 0.0),
+                        size,
+                    );
+                    egui::Spinner::new().paint_at(ui, rect);
+                }
+            } else if self.screenshoter.pending.is_some() {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Loading screenshot…");
+                });
+            }
         });
+    }
+
+    fn request_screenshot(&mut self, ctx: &egui::Context) {
+        if self.screenshoter.pending.is_some() {
+            return;
+        }
+        self.screenshoter.error = None;
+
+        let client = self.client.clone();
+        let ctx = ctx.clone();
+        let max_side = ctx.input(|input| input.max_texture_side) as u32;
+        let (sender, result) = oneshot::channel();
+        let task = self.rt.spawn(async move {
+            let screenshot = async {
+                let response = client.invoke_operation(&OperationType(4), None).await?;
+                let bytes = response.bytes().await?;
+                tokio::task::spawn_blocking(move || decode_screenshot(&bytes, max_side)).await?
+            }
+            .await;
+            let _ = sender.send(screenshot);
+            ctx.request_repaint();
+        });
+        self.screenshoter.pending = Some(ScreenshotRequest {
+            result,
+            task: task.abort_handle(),
+        });
+    }
+}
+
+fn decode_screenshot(bytes: &[u8], max_side: u32) -> anyhow::Result<ColorImage> {
+    let image = image::load_from_memory(bytes)?;
+    let image = if image.width().max(image.height()) > max_side {
+        image.resize(max_side, max_side, image::imageops::FilterType::Triangle)
+    } else {
+        image
+    };
+    let rgba = image.into_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Ok(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+}
+
+fn parse_server_address(address: &str) -> Result<String, &'static str> {
+    const INVALID_ADDRESS: &str = "Enter a valid server IP address or HTTP(S) URL.";
+    let address = address.trim();
+    let url = match address.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => format!("http://{ip}:5000"),
+        Ok(IpAddr::V6(ip)) => format!("http://[{ip}]:5000"),
+        Err(_) if address.contains("://") => address.to_owned(),
+        Err(_) if address.parse::<std::net::SocketAddr>().is_ok() => format!("http://{address}"),
+        Err(_) => return Err(INVALID_ADDRESS),
+    };
+    let url = reqwest::Url::parse(&url).map_err(|_| INVALID_ADDRESS)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(INVALID_ADDRESS);
+    }
+
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_screenshot, parse_server_address};
+
+    #[test]
+    fn screenshot_respects_texture_limit_and_keeps_aspect_ratio() {
+        let image = image::DynamicImage::new_rgba8(8, 4);
+        let mut png = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        assert_eq!(decode_screenshot(png.get_ref(), 8).unwrap().size, [8, 4]);
+        assert_eq!(decode_screenshot(png.get_ref(), 4).unwrap().size, [4, 2]);
+        assert!(decode_screenshot(b"not an image", 4).is_err());
+    }
+
+    #[test]
+    fn accepts_ip_addresses_and_http_urls() {
+        for (input, expected) in [
+            (" 192.168.1.13 ", "http://192.168.1.13:5000"),
+            ("192.168.1.13:8080", "http://192.168.1.13:8080"),
+            ("::1", "http://[::1]:5000"),
+            ("[::1]:8080", "http://[::1]:8080"),
+            ("https://server.example/api/", "https://server.example/api"),
+        ] {
+            assert_eq!(
+                parse_server_address(input).as_deref(),
+                Ok(expected),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_server_addresses() {
+        for input in ["", "192.168.1.999", "127.0.0.1:65536", "ftp://127.0.0.1"] {
+            assert!(parse_server_address(input).is_err(), "{input}");
+        }
     }
 }
 
@@ -408,6 +565,7 @@ trait FileDialogMyExt {
     fn on_android<T>(self, execute: T) -> Self
     where
         T: Fn(FileDialog) -> FileDialog;
+    fn with_default_path(self) -> Self;
 }
 impl FileDialogMyExt for FileDialog {
     #[inline]
@@ -420,6 +578,10 @@ impl FileDialogMyExt for FileDialog {
         #[cfg(not(target_os = "android"))]
         return self;
     }
+    #[inline]
+    fn with_default_path(self) -> Self {
+        self.on_android(|x| x.initial_directory("/sdcard/Download".into()))
+    }
 }
 
 trait MyInto<T> {
@@ -430,49 +592,13 @@ impl<T> MyInto<T> for T {
         Arc::new(Mutex::new(self))
     }
 }
-trait IsEquals<T> {
-    fn is_equals(&self, equals_to: T) -> bool;
-    fn is_not_equals(&self, not_equals_to: T) -> bool;
+trait ProcessAtomic<T> {
+    fn process_atomic(&self, process: impl FnOnce(&mut T));
 }
-// impl<T> IsEquals<&T> for Arc<Mutex<T>> where T : for<'a> std::cmp::PartialEq<&'a T> {
-// 	fn is_equals(&self, equals_to: &T) -> bool {
-// 		self.lock().is_ok_and(|x| *x == equals_to)
-// 	}
-
-// 	fn is_not_equals(&self, not_equals_to: &T) -> bool {
-// 		self.lock().is_ok_and(|x| *x != not_equals_to)
-// 	}
-// }
-impl IsEquals<&PageType> for Arc<Mutex<PageType>> {
-    fn is_equals(&self, equals_to: &PageType) -> bool {
-        self.lock().is_equals(equals_to)
-    }
-
-    fn is_not_equals(&self, not_equals_to: &PageType) -> bool {
-        self.lock().is_not_equals(not_equals_to)
-    }
-}
-impl IsEquals<&PageType> for LockResult<MutexGuard<'_, PageType>> {
-    fn is_equals(&self, equals_to: &PageType) -> bool {
-        self.as_ref().is_ok_and(|x| **x == *equals_to)
-    }
-    fn is_not_equals(&self, not_equals_to: &PageType) -> bool {
-        self.as_ref().is_ok_and(|x| **x != *not_equals_to)
-    }
-}
-trait SetAtomic<T> {
-    fn set_atomic(&self, to_set: T);
-}
-
-impl<T> SetAtomic<T> for Arc<Mutex<T>> {
+impl<T> ProcessAtomic<T> for Arc<Mutex<T>> {
     #[track_caller]
-    fn set_atomic(&self, to_set: T) {
-        *self.lock().unwrap() = to_set;
-        // if let Ok(mut lock) = self.lock() {
-        //     *lock = to_set;
-        // }
-        // else {
+    fn process_atomic(&self, process: impl FnOnce(&mut T)) {
+        process(&mut *self.lock().unwrap());
         // TODO: Log lock error
-        // }
     }
 }

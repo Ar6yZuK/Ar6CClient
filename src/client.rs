@@ -147,7 +147,7 @@ impl Client {
     pub fn new(baseurl: &str) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         let client = {
-            let dur = ::std::time::Duration::from_secs(15u64);
+            let dur = ::std::time::Duration::from_secs(30u64);
             reqwest::ClientBuilder::new()
                 .connect_timeout(dur)
                 .timeout(dur)
@@ -379,8 +379,8 @@ impl Client {
     pub async fn invoke_operation_v2<'a>(
         &'a self,
         operation_name: &'a str,
-        body: &'a types::OperationValue,
-    ) -> Result<ResponseValue<()>, Error<()>> {
+        body: Option<&'a types::OperationValue>,
+    ) -> Result<Response, Error<()>> {
         let url = format!(
             "{}/V2/{}",
             self.baseurl,
@@ -406,7 +406,7 @@ impl Client {
         self.post(&result, &info).await?;
         let response = result?;
         match response.status().as_u16() {
-            200u16 => Ok(ResponseValue::empty(response)),
+            200u16 => Ok(response),
             _ => Err(Error::UnexpectedResponse(response)),
         }
     }
