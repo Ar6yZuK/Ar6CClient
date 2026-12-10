@@ -1,6 +1,7 @@
 #[cfg(target_os = "android")]
 use jni::{JavaVM, objects::JObject};
 
+#[path = "app.rs"] // Keep `App` resolvable on case-sensitive filesystems.
 pub mod App;
 pub mod app;
 mod client;
@@ -16,7 +17,10 @@ fn android_main(app: android_activity::AndroidApp) {
     let run_result = eframe::run_native(
         "Ar6CClient",
         native_options,
-        Box::new(|ctx| { request_all_files_access()?; Ok(Box::new(app::MyApp::new(ctx))) }),
+        Box::new(|ctx| {
+            request_all_files_access()?;
+            Ok(Box::new(app::MyApp::new(ctx)))
+        }),
     );
     println!("run_native exited: {:?}", run_result);
 }
@@ -114,7 +118,10 @@ pub fn hide_navigation_bar(app: &android_activity::AndroidApp) {
 // FOR SENDING FILES TO SERVER
 #[cfg(target_os = "android")]
 pub fn request_all_files_access() -> anyhow::Result<()> {
-    use jni::{objects::{JObject, JValue}, JavaVM};
+    use jni::{
+        JavaVM,
+        objects::{JObject, JValue},
+    };
 
     let ctx = ndk_context::android_context();
     let vm = unsafe { JavaVM::from_raw(ctx.vm().cast()) }?;
@@ -123,12 +130,9 @@ pub fn request_all_files_access() -> anyhow::Result<()> {
 
     // 1. Check if Environment.isExternalStorageManager() is already true
     let environment_class = env.find_class("android/os/Environment")?;
-    let is_manager = env.call_static_method(
-        &environment_class,
-        "isExternalStorageManager",
-        "()Z",
-        &[]
-    )?.z()?;
+    let is_manager = env
+        .call_static_method(&environment_class, "isExternalStorageManager", "()Z", &[])?
+        .z()?;
 
     if is_manager {
         println!("We already have raw filesystem access!");
@@ -136,28 +140,27 @@ pub fn request_all_files_access() -> anyhow::Result<()> {
     }
 
     // 2. Get the app's package name
-    let package_name = env.call_method(
-        &activity,
-        "getPackageName",
-        "()Ljava/lang/String;",
-        &[]
-    )?.l()?;
+    let package_name = env
+        .call_method(&activity, "getPackageName", "()Ljava/lang/String;", &[])?
+        .l()?;
     let package_name_str: String = env.get_string((&package_name).into())?.into();
 
     // 3. Create Uri: package:<your.app.package>
     let uri_string = env.new_string(format!("package:{}", package_name_str))?;
     let uri_class = env.find_class("android/net/Uri")?;
-    let uri = env.call_static_method(
-        uri_class,
-        "parse",
-        "(Ljava/lang/String;)Landroid/net/Uri;",
-        &[JValue::Object(&uri_string)]
-    )?.l()?;
+    let uri = env
+        .call_static_method(
+            uri_class,
+            "parse",
+            "(Ljava/lang/String;)Landroid/net/Uri;",
+            &[JValue::Object(&uri_string)],
+        )?
+        .l()?;
 
     // 4. Create Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, uri)
     let intent_class = env.find_class("android/content/Intent")?;
-    let action_manage = env.new_string("android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION")?;
-
+    let action_manage =
+        env.new_string("android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION")?;
 
     let intent = env.new_object(
         &intent_class,
@@ -183,5 +186,5 @@ pub fn request_all_files_access() -> anyhow::Result<()> {
         &[JValue::Object(&intent)],
     )?;
 
-	Ok(())
+    Ok(())
 }

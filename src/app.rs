@@ -545,6 +545,17 @@ mod tests {
             assert!(parse_server_address(input).is_err(), "{input}");
         }
     }
+
+    #[test]
+    fn rejects_server_urls_with_user_info_query_or_fragment() {
+        for input in [
+            "https://user@server.example",
+            "https://server.example/api?mode=test",
+            "https://server.example/api#section",
+        ] {
+            assert!(parse_server_address(input).is_err(), "{input}");
+        }
+    }
 }
 
 fn show_result(r: Result<(), anyhow::Error>, ok_perfix: impl AsRef<str>) {
