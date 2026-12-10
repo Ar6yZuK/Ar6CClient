@@ -508,4 +508,4 @@ pub mod prelude {
     #[allow(unused_imports)]
     pub use super::Client;
 }
-const _: &str = include_str!("C:\\rusts\\Ar6CClient\\Ar6CClient\\Ar6CClient\\openapi_spec.json");
+const _: &str = include_str!("../openapi_spec.json");

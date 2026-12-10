@@ -1,6 +1,7 @@
 #[cfg(target_os = "android")]
 use jni::{JavaVM, objects::JObject};
 
+#[path = "app.rs"] // Keep `App` resolvable on case-sensitive filesystems.
 pub mod App;
 pub mod app;
 mod client;

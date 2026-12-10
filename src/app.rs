@@ -8,7 +8,8 @@ use std::{
 
 use bytes::Bytes;
 use eframe::egui::{
-    CentralPanel, ImageSource, Sense, Spinner, load::{self},
+    CentralPanel, ImageSource, Sense, Spinner,
+    load::{self},
 };
 use eframe::egui::{
     ImageSize,
@@ -57,10 +58,12 @@ impl eframe::App for MyApp {
 
         CentralPanel::default().frame(frame).show(ui, |ui| {
             let screenshot = Arc::clone(&self.screenshoter.current);
-            if let Ok(mut screenshot_mutex) = screenshot.lock() && let Some(screenshot) = &*screenshot_mutex {
-				let mut show_loading_spinner = false;
-				
-				let screenshot_uri = get_image_uri(screenshot.id);
+            if let Ok(mut screenshot_mutex) = screenshot.lock()
+                && let Some(screenshot) = &*screenshot_mutex
+            {
+                let mut show_loading_spinner = false;
+
+                let screenshot_uri = get_image_uri(screenshot.id);
                 let bytes = if ui
                     .try_load_texture(
                         &screenshot_uri,
@@ -86,7 +89,7 @@ impl eframe::App for MyApp {
                     }
                     result_bytes
                 } else {
-					show_loading_spinner = true;
+                    show_loading_spinner = true;
                     println!(
                         "Load cache bytes error or first load for id: {}",
                         screenshot.id
@@ -99,7 +102,8 @@ impl eframe::App for MyApp {
                     Some(bytes)
                 } else {
                     // if current image isnt cached show previous and cache current
-                    if let Err(bytes_error) = ui.try_load_bytes(&screenshot_uri) && matches!(bytes_error, LoadError::Loading { 0: _ })
+                    if let Err(bytes_error) = ui.try_load_bytes(&screenshot_uri)
+                        && matches!(bytes_error, LoadError::Loading { 0: _ })
                     {
                         // do not cached previous
                         println!("Caching screenshot: {}", screenshot.id);
@@ -107,10 +111,13 @@ impl eframe::App for MyApp {
                     }
 
                     let previous_screenshot_id = screenshot.id - 1;
-                    if previous_screenshot_id == 0 { // if first screenshot request
-						show_loading_spinner = false;
+                    if previous_screenshot_id == 0 {
+                        // if first screenshot request
+                        show_loading_spinner = false;
                         screenshot_uri = get_image_uri(0);
-                        Some(load::Bytes::Static(include_bytes!("assets/loading_screenshot.gif")))
+                        Some(load::Bytes::Static(include_bytes!(
+                            "assets/loading_screenshot.gif"
+                        )))
                     } else {
                         screenshot_uri = get_image_uri(previous_screenshot_id);
                         if let Ok(bytes) = ui.try_load_bytes(&screenshot_uri) {
@@ -124,8 +131,8 @@ impl eframe::App for MyApp {
                                         "Showing previous screenshot: {}",
                                         previous_screenshot_id
                                     );
-									show_loading_spinner = true;
-									Some(bytes)
+                                    show_loading_spinner = true;
+                                    Some(bytes)
                                 }
                                 BytesPoll::Pending { size: _ } => {
                                     println!(
@@ -147,19 +154,29 @@ impl eframe::App for MyApp {
 
                 if let Some(bytes) = bytes {
                     println!("printing: {}", screenshot_uri);
-                    let image_response = ui.image(ImageSource::Bytes {
+                    let image_response = ui
+                        .image(ImageSource::Bytes {
                             uri: Cow::Owned(screenshot_uri),
                             bytes,
                         })
                         .interact(Sense::click());
-					if show_loading_spinner {
-						let spinner = Spinner::new();
-						let slider_size = ui.style().spacing.interact_size.y;
-						let image_right_top = image_response.interact_rect.right_top();
-						let slider_left = image_right_top.x - slider_size;
-						let slider_bottom = image_right_top.y - slider_size;
-					    spinner.paint_at(ui, eframe::egui::Rect { min: eframe::egui::Pos2 { x: slider_left, y: slider_bottom }, max: image_right_top }); // screenshot loading indicator            
-					}
+                    if show_loading_spinner {
+                        let spinner = Spinner::new();
+                        let slider_size = ui.style().spacing.interact_size.y;
+                        let image_right_top = image_response.interact_rect.right_top();
+                        let slider_left = image_right_top.x - slider_size;
+                        let slider_bottom = image_right_top.y - slider_size;
+                        spinner.paint_at(
+                            ui,
+                            eframe::egui::Rect {
+                                min: eframe::egui::Pos2 {
+                                    x: slider_left,
+                                    y: slider_bottom,
+                                },
+                                max: image_right_top,
+                            },
+                        ); // screenshot loading indicator
+                    }
 
                     if image_response.clicked() {
                         // ui.forget_all_images(); // Clear previous chached screenshots
@@ -172,9 +189,7 @@ impl eframe::App for MyApp {
                 let escape_pressed = ui.input(|i| i.key_pressed(eframe::egui::Key::Escape));
                 if escape_pressed {
                     *screenshot_mutex = None;
-                    if let Ok(mut is_loading) = self.screenshoter.is_loading.lock() {
-                        *is_loading = false;
-                    } // TODO: rewrite to set_atomic
+                    self.screenshoter.is_loading.set_if_unpoisoned(false);
                     self.current_page.set_atomic(PageType::Main);
                     ui.forget_all_images();
                     return;
@@ -317,7 +332,9 @@ impl MyApp {
             self.file_dialog.save_file();
         }
 
-        if let Some(_path_to_saving_file) = MyApp::update_file_dialog(&mut self.file_dialog, &self.path_to_saved_file, ui) {
+        if let Some(_path_to_saving_file) =
+            MyApp::update_file_dialog(&mut self.file_dialog, &self.path_to_saved_file, ui)
+        {
             let path_to_saved_file = Arc::clone(&self.path_to_saved_file);
             let file_data = Arc::clone(&self.file_data);
             self.rt.spawn(async move {
@@ -346,9 +363,7 @@ impl MyApp {
     }
     fn request_screenshot(&mut self) {
         println!("Requesting new screenshot");
-        if let Ok(mut is_loading) = self.screenshoter.is_loading.lock() {
-            *is_loading = true;
-        }
+        self.screenshoter.is_loading.set_if_unpoisoned(true);
         let screenshot_id = self.screenshoter.counter + 1;
         self.screenshoter.counter = screenshot_id;
 
@@ -359,26 +374,18 @@ impl MyApp {
 
         let request_screenshot = async move || -> anyhow::Result<()> {
             current_page.set_atomic(PageType::Screenshot); // If any error occur in this method current_page does not change automatically! Do not trust this fully
-            if current_page.is_not_equals(&PageType::Screenshot) {
-                anyhow::bail!("Cancelled by user");
-            }
+            ensure_screenshot_page(&current_page)?;
             let response = client.invoke_operation(&OperationType(4), None).await?;
-            if current_page.is_not_equals(&PageType::Screenshot) {
-                anyhow::bail!("Cancelled by user");
-            }
+            ensure_screenshot_page(&current_page)?;
             let response_bytes = response.bytes().await?;
-            if current_page.is_not_equals(&PageType::Screenshot) {
-                anyhow::bail!("Cancelled by user");
-            }
+            ensure_screenshot_page(&current_page)?;
             let bytes: Arc<[u8]> = Arc::from(response_bytes.as_ref());
             if let Ok(mut screenshot) = screenshot.lock() {
                 *screenshot = Some(Screenshot {
                     bytes,
                     id: screenshot_id,
                 });
-                if let Ok(mut is_loading) = is_loading.lock() {
-                    *is_loading = false;
-                }
+                is_loading.set_if_unpoisoned(false);
             }
 
             Ok(())
@@ -388,6 +395,13 @@ impl MyApp {
             show_result(r, format!("Screenshot received with id: {screenshot_id}"));
         });
     }
+}
+
+fn ensure_screenshot_page(current_page: &Arc<Mutex<PageType>>) -> anyhow::Result<()> {
+    if current_page.is_not_equals(&PageType::Screenshot) {
+        anyhow::bail!("Cancelled by user");
+    }
+    Ok(())
 }
 
 fn show_result(r: Result<(), anyhow::Error>, ok_perfix: impl AsRef<str>) {
@@ -462,17 +476,22 @@ impl IsEquals<&PageType> for LockResult<MutexGuard<'_, PageType>> {
 }
 trait SetAtomic<T> {
     fn set_atomic(&self, to_set: T);
+    fn set_if_unpoisoned(&self, to_set: T);
 }
 
 impl<T> SetAtomic<T> for Arc<Mutex<T>> {
     #[track_caller]
     fn set_atomic(&self, to_set: T) {
         *self.lock().unwrap() = to_set;
-        // if let Ok(mut lock) = self.lock() {
-        //     *lock = to_set;
-        // }
-        // else {
-        // TODO: Log lock error
-        // }
+    }
+
+    fn set_if_unpoisoned(&self, to_set: T) {
+        if let Ok(mut lock) = self.lock() {
+            *lock = to_set;
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "app_tests.rs"]
+mod tests;
