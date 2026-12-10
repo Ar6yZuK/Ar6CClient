@@ -10,10 +10,8 @@ edition = "2024"
 min_sdk_version = 29
 target_sdk_version = 36
 
-# [package.metadata.android.signing.release] # debug mode is not build if not comment this line
-# uncomment for working
-# path = "" # use your own key for signing apk in release mode
-# keystore_password = "" # use your own password for signing apk in release mode
+# For Android release signing, set CARGO_APK_RELEASE_KEYSTORE and
+# CARGO_APK_RELEASE_KEYSTORE_PASSWORD outside this manifest.
 
 [lib]
 crate-type = ["cdylib"] # Crucial: Compiles the project as a dynamic C library (.so) For android
