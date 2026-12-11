@@ -273,20 +273,16 @@ impl MyApp {
             let picking_file = Arc::clone(&self.picking_file);
             let file_data = Arc::clone(&self.file_data);
 
-            let f = async move || -> anyhow::Result<()> {
+            let f = async move || -> anyhow::Result<bool> {
                 const RECEIVE_FILE_TO_CLIENT_OPERATION: &OperationType = &OperationType(6); // See Ar6C\Ar6CLibrary\V1\OperationType.cs enum
                 let request_file_response = client
                     .invoke_operation(RECEIVE_FILE_TO_CLIENT_OPERATION, None)
                     .await?;
 
                 let response_text = request_file_response.text().await?;
-                println!("{}", response_text);
-                let text = response_text
-                    .trim_start_matches("data: \"")
-                    .trim_end()
-                    .trim_end_matches("\""); // trim `data: \"\"\n`. To get guid
-                println!("trimmed: {}", text);
-                let uuid = Uuid::parse_str(text)?;
+                let Some(uuid) = parse_file_offer(&response_text)? else {
+                    return Ok(false);
+                };
 
                 let get_file_response = client.get_server_file(&uuid).await?;
 
@@ -316,12 +312,14 @@ impl MyApp {
                     // ui.request_repaint(); // TODO: repaint when picked file. for update file_dialog
                 }
 
-                Ok(())
+                Ok(true)
             };
 
             self.rt.spawn(async move {
-                let r = f().await;
-                show_result(r, "File Received");
+                match f().await {
+                    Ok(false) => println!("File selection cancelled on server"),
+                    result => show_result(result.map(|_| ()), "File Received"),
+                }
             });
         };
 
@@ -472,6 +470,23 @@ impl MyApp {
     }
 }
 
+fn parse_file_offer(response: &str) -> anyhow::Result<Option<Uuid>> {
+    let mut data = Vec::new();
+    for line in response.lines() {
+        if line.is_empty() && !data.is_empty() {
+            if data == [""] {
+                // ASP.NET Core formats a null SSE item as an empty data field.
+                return Ok(None);
+            }
+            return Ok(serde_json::from_str(&data.join("\n"))?);
+        }
+        if let Some(value) = line.strip_prefix("data:") {
+            data.push(value.strip_prefix(' ').unwrap_or(value));
+        }
+    }
+    anyhow::bail!("No complete file offer event")
+}
+
 fn decode_screenshot(bytes: &[u8], max_side: u32) -> anyhow::Result<ColorImage> {
     let image = image::load_from_memory(bytes)?;
     let image = if image.width().max(image.height()) > max_side {
@@ -510,7 +525,32 @@ fn parse_server_address(address: &str) -> Result<String, &'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_screenshot, parse_server_address};
+    use super::{decode_screenshot, parse_file_offer, parse_server_address};
+
+    #[test]
+    fn reads_file_offer_after_sse_keepalive() {
+        let response = concat!(
+            ": keepalive\r\n\r\n",
+            "data: \"dc5aba61-36ff-4545-978f-fe8c4f4922db\"\r\n\r\n"
+        );
+        assert_eq!(
+            parse_file_offer(response).unwrap().unwrap().to_string(),
+            "dc5aba61-36ff-4545-978f-fe8c4f4922db"
+        );
+    }
+
+    #[test]
+    fn empty_or_null_file_offer_is_cancellation() {
+        for response in ["data: \n\n", "data: null\n\n"] {
+            assert_eq!(parse_file_offer(response).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_or_incomplete_file_offer() {
+        assert!(parse_file_offer("data: \"not a uuid\"\n\n").is_err());
+        assert!(parse_file_offer("data: null\n").is_err());
+    }
 
     #[test]
     fn screenshot_respects_texture_limit_and_keeps_aspect_ratio() {

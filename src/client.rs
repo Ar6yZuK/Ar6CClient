@@ -15,9 +15,9 @@ pub mod types {
     pub struct OperationDto {
         pub description: ::std::string::String,
         pub name: ::std::string::String,
-        pub parameter: ParameterDto,
+        pub parameter: Option<ParameterDto>,
         #[serde(rename = "return")]
-        pub return_: ReturnDto,
+        pub return_: Option<ReturnDto>,
     }
     #[doc = "`OperationType`"]
     #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
@@ -509,3 +509,34 @@ pub mod prelude {
     pub use super::Client;
 }
 const _: &str = include_str!("../openapi_spec.json");
+
+#[cfg(test)]
+mod tests {
+    use super::types::OperationDto;
+
+    #[test]
+    fn v2_catalog_accepts_nullable_parameter_and_return() {
+        let operations: Vec<OperationDto> = serde_json::from_str(
+            r#"[
+                {
+                    "name": "ExampleWithReturn",
+                    "description": "Returns a message",
+                    "parameter": null,
+                    "return": {"name": "Message", "description": "Output", "type": "String"}
+                },
+                {
+                    "name": "ExampleWithParameter",
+                    "description": "Receives a message",
+                    "parameter": {"name": "Message", "description": "Input", "type": "String"},
+                    "return": null
+                }
+            ]"#,
+        )
+        .unwrap();
+
+        assert!(operations[0].parameter.is_none());
+        assert_eq!(operations[0].return_.as_ref().unwrap().type_, "String");
+        assert_eq!(operations[1].parameter.as_ref().unwrap().name, "Message");
+        assert!(operations[1].return_.is_none());
+    }
+}
