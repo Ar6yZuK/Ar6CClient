@@ -168,7 +168,23 @@ impl Client {
             client,
         }
     }
+
+    pub async fn click_at_position(&self, x: u32, y: u32) -> Result<(), Error<()>> {
+        const CLICK_AT_POSITION: types::OperationType = types::OperationType(5);
+        self.invoke_operation(&CLICK_AT_POSITION, Some(&click_body(x, y)))
+            .await?;
+        Ok(())
+    }
 }
+
+fn click_body(x: u32, y: u32) -> types::OperationValue {
+    // Ar6CLibrary's converter reads the case-sensitive Type field before Value.
+    types::OperationValue(serde_json::Map::from_iter([
+        ("Type".into(), "Ar6CLibrary.MyPoint, Ar6CLibrary".into()),
+        ("Value".into(), serde_json::json!({ "x": x, "y": y })),
+    ]))
+}
+
 impl ClientInfo<()> for Client {
     fn api_version() -> &'static str {
         "1.0.0"
@@ -512,7 +528,15 @@ const _: &str = include_str!("../openapi_spec.json");
 
 #[cfg(test)]
 mod tests {
-    use super::types::OperationDto;
+    use super::{click_body, types::OperationDto};
+
+    #[test]
+    fn click_body_matches_ar6c_operation_value() {
+        assert_eq!(
+            serde_json::to_string(&click_body(123, 456)).unwrap(),
+            r#"{"Type":"Ar6CLibrary.MyPoint, Ar6CLibrary","Value":{"x":123,"y":456}}"#
+        );
+    }
 
     #[test]
     fn v2_catalog_accepts_nullable_parameter_and_return() {

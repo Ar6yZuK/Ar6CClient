@@ -19,6 +19,7 @@ use super::client::{Client, types::OperationType};
 
 const DEFAULT_SERVER_URL: &str = "http://192.168.1.13:5000";
 const SERVER_URL_KEY: &str = "server_url";
+const SCREENSHOT_BUTTON_SIZE: [f32; 2] = [72.0, 36.0];
 
 pub struct MyApp {
     client: Client,
@@ -49,13 +50,43 @@ enum PageType {
 #[derive(Default)]
 struct ScreenshoterView {
     texture: Option<TextureHandle>,
-    pending: Option<ScreenshotRequest>,
+    source_size: [u32; 2],
+    target: Option<[u32; 2]>,
+    pending: Option<PendingRequest<Screenshot>>,
+    pending_click: Option<PendingRequest<()>>,
     error: Option<String>,
+    click_error: Option<String>,
 }
 
-struct ScreenshotRequest {
-    result: oneshot::Receiver<anyhow::Result<ColorImage>>,
+impl ScreenshoterView {
+    fn set_source_size(&mut self, source_size: [u32; 2]) {
+        if self.source_size != source_size {
+            self.target = None;
+            self.source_size = source_size;
+        }
+    }
+}
+
+struct Screenshot {
+    image: ColorImage,
+    source_size: [u32; 2],
+}
+
+struct PendingRequest<T> {
+    result: oneshot::Receiver<anyhow::Result<T>>,
     task: AbortHandle,
+}
+
+impl<T> PendingRequest<T> {
+    fn take_result(request: &mut Option<Self>) -> Option<anyhow::Result<T>> {
+        let result = match request.as_mut()?.result.try_recv() {
+            Ok(result) => result,
+            Err(oneshot::error::TryRecvError::Empty) => return None,
+            Err(oneshot::error::TryRecvError::Closed) => Err(anyhow::anyhow!("Request stopped.")),
+        };
+        *request = None;
+        Some(result)
+    }
 }
 
 impl eframe::App for MyApp {
@@ -205,6 +236,7 @@ impl MyApp {
         }
 
         let mut applied = false;
+        let mut address_changed = false;
         eframe::egui::Window::new("Settings")
             .open(&mut self.settings_open)
             .resizable(false)
@@ -220,6 +252,7 @@ impl MyApp {
                 if ui.button("Apply").clicked() {
                     match parse_server_address(&self.server_address_input) {
                         Ok(address) => {
+                            address_changed = self.client.baseurl != address;
                             self.client.baseurl = address;
                             applied = true;
                         }
@@ -236,6 +269,10 @@ impl MyApp {
                 storage.flush();
             }
             self.settings_open = false;
+            if address_changed && self.current_page == PageType::Screenshot {
+                self.reset_screenshot_view();
+                self.request_screenshot(ctx);
+            }
         }
     }
 
@@ -363,48 +400,64 @@ impl MyApp {
     }
     fn show_screenshot_page(&mut self, ui: &mut egui::Ui, frame: egui::Frame) {
         let mut go_back = !self.settings_open && ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut click = false;
+        let mut refresh = false;
         Panel::right("screenshot_controls")
-            .exact_size(68.0)
+            .exact_size(SCREENSHOT_BUTTON_SIZE[0] + frame.total_margin().sum().x)
             .resizable(false)
             .frame(frame)
             .show(ui, |ui| {
-                go_back |= ui.small_button("Back").clicked();
-                if ui.small_button("Settings").clicked() {
+                go_back |= screenshot_button(ui, "Back", true).clicked();
+                if screenshot_button(ui, "Settings", true).clicked() {
                     self.open_settings();
                 }
+                let ready = !self.settings_open
+                    && self.screenshoter.pending.is_none()
+                    && self.screenshoter.pending_click.is_none();
+                refresh = screenshot_button(ui, "Refresh", ready).clicked();
+                click = screenshot_button(
+                    ui,
+                    "Click",
+                    ready
+                        && self.screenshoter.target.is_some()
+                        && self.screenshoter.error.is_none(),
+                )
+                .clicked();
             });
 
         if go_back {
-            if let Some(request) = self.screenshoter.pending.take() {
-                request.task.abort();
-            }
-            self.screenshoter = ScreenshoterView::default();
+            self.reset_screenshot_view();
             self.current_page = PageType::Main;
             ui.request_repaint();
             return;
         }
 
-        if let Some(request) = &mut self.screenshoter.pending {
-            let result = match request.result.try_recv() {
-                Ok(result) => Some(result),
-                Err(oneshot::error::TryRecvError::Empty) => None,
-                Err(oneshot::error::TryRecvError::Closed) => {
-                    Some(Err(anyhow::anyhow!("Screenshot request stopped.")))
-                }
-            };
-            if let Some(result) = result {
-                self.screenshoter.pending = None;
-                match result {
-                    Ok(image) => {
-                        let options = egui::TextureOptions::LINEAR;
-                        if let Some(texture) = &mut self.screenshoter.texture {
-                            texture.set(image, options);
-                        } else {
-                            self.screenshoter.texture =
-                                Some(ui.ctx().load_texture("screenshot", image, options));
-                        }
+        if refresh {
+            self.request_screenshot(ui.ctx());
+        } else if click {
+            self.request_click(ui.ctx());
+        }
+
+        if let Some(result) = PendingRequest::take_result(&mut self.screenshoter.pending) {
+            match result {
+                Ok(Screenshot { image, source_size }) => {
+                    let options = egui::TextureOptions::LINEAR;
+                    if let Some(texture) = &mut self.screenshoter.texture {
+                        texture.set(image, options);
+                    } else {
+                        self.screenshoter.texture =
+                            Some(ui.ctx().load_texture("screenshot", image, options));
                     }
-                    Err(error) => self.screenshoter.error = Some(error.to_string()),
+                    self.screenshoter.set_source_size(source_size);
+                }
+                Err(error) => self.screenshoter.error = Some(error.to_string()),
+            }
+        }
+        if let Some(result) = PendingRequest::take_result(&mut self.screenshoter.pending_click) {
+            match result {
+                Ok(()) => self.request_screenshot(ui.ctx()),
+                Err(error) => {
+                    self.screenshoter.click_error = Some(format!("Click not confirmed: {error}"));
                 }
             }
         }
@@ -416,20 +469,61 @@ impl MyApp {
                     self.request_screenshot(ui.ctx());
                 }
             }
+            if let Some(error) = &self.screenshoter.click_error {
+                ui.colored_label(egui::Color32::RED, error);
+            }
 
             if let Some(texture) = &self.screenshoter.texture {
-                let response = ui.add(
-                    egui::Image::from_texture(texture)
-                        .max_size(ui.available_size())
-                        .sense(egui::Sense::click()),
+                let can_select = !self.settings_open
+                    && self.screenshoter.pending.is_none()
+                    && self.screenshoter.pending_click.is_none()
+                    && self.screenshoter.error.is_none();
+                let available = ui.available_size();
+                let size = egui::Image::from_texture(texture)
+                    .max_size(available)
+                    .calc_size(available, Some(texture.size_vec2()));
+                let sense = if can_select {
+                    egui::Sense::click()
+                } else {
+                    egui::Sense::hover()
+                };
+                // The response can cover more space than the painted image.
+                let (image_rect, response) = ui.allocate_exact_size(size, sense);
+                ui.painter().image(
+                    texture.id(),
+                    image_rect,
+                    egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
                 );
-                if response.clicked() {
-                    self.request_screenshot(ui.ctx());
+                let source_size = self.screenshoter.source_size;
+                if can_select
+                    && response.clicked_by(egui::PointerButton::Primary)
+                    && let Some(pos) = response.interact_pointer_pos()
+                    && let Some(point) = screenshot_pixel(image_rect, pos, source_size)
+                {
+                    self.screenshoter.target = Some(point);
+                    self.screenshoter.click_error = None;
                 }
-                if self.screenshoter.pending.is_some() {
+                if let Some([x, y]) = self.screenshoter.target {
+                    let [width, height] = source_size;
+                    let center = image_rect.min
+                        + egui::vec2(
+                            image_rect.width() * (x as f32 + 0.5) / width as f32,
+                            image_rect.height() * (y as f32 + 0.5) / height as f32,
+                        );
+                    let painter = ui.painter().with_clip_rect(image_rect);
+                    painter.circle_filled(center, 5.0, egui::Color32::RED);
+                    painter.circle_stroke(
+                        center,
+                        5.0,
+                        egui::Stroke::new(1.0, egui::Color32::WHITE),
+                    );
+                }
+                if self.screenshoter.pending.is_some() || self.screenshoter.pending_click.is_some()
+                {
                     let size = egui::vec2(18.0, 18.0);
                     let rect = egui::Rect::from_min_size(
-                        response.rect.right_top() - egui::vec2(size.x, 0.0),
+                        image_rect.right_top() - egui::vec2(size.x, 0.0),
                         size,
                     );
                     egui::Spinner::new().paint_at(ui, rect);
@@ -443,11 +537,41 @@ impl MyApp {
         });
     }
 
+    fn reset_screenshot_view(&mut self) {
+        let view = std::mem::take(&mut self.screenshoter);
+        if let Some(request) = view.pending {
+            request.task.abort();
+        }
+        if let Some(request) = view.pending_click {
+            request.task.abort();
+        }
+    }
+
+    fn request_click(&mut self, ctx: &egui::Context) {
+        let Some([x, y]) = self.screenshoter.target else {
+            return;
+        };
+        self.screenshoter.click_error = None;
+        let client = self.client.clone();
+        let ctx = ctx.clone();
+        let (sender, result) = oneshot::channel();
+        let task = self.rt.spawn(async move {
+            let result = client.click_at_position(x, y).await.map_err(Into::into);
+            let _ = sender.send(result);
+            ctx.request_repaint();
+        });
+        self.screenshoter.pending_click = Some(PendingRequest {
+            result,
+            task: task.abort_handle(),
+        });
+    }
+
     fn request_screenshot(&mut self, ctx: &egui::Context) {
         if self.screenshoter.pending.is_some() {
             return;
         }
         self.screenshoter.error = None;
+        self.screenshoter.click_error = None;
 
         let client = self.client.clone();
         let ctx = ctx.clone();
@@ -463,11 +587,21 @@ impl MyApp {
             let _ = sender.send(screenshot);
             ctx.request_repaint();
         });
-        self.screenshoter.pending = Some(ScreenshotRequest {
+        self.screenshoter.pending = Some(PendingRequest {
             result,
             task: task.abort_handle(),
         });
     }
+}
+
+fn screenshot_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.add_sized(
+            SCREENSHOT_BUTTON_SIZE,
+            egui::Button::new(label).wrap_mode(egui::TextWrapMode::Truncate),
+        )
+    })
+    .inner
 }
 
 fn parse_file_offer(response: &str) -> anyhow::Result<Option<Uuid>> {
@@ -487,8 +621,25 @@ fn parse_file_offer(response: &str) -> anyhow::Result<Option<Uuid>> {
     anyhow::bail!("No complete file offer event")
 }
 
-fn decode_screenshot(bytes: &[u8], max_side: u32) -> anyhow::Result<ColorImage> {
+fn screenshot_pixel(
+    rect: egui::Rect,
+    pos: egui::Pos2,
+    [width, height]: [u32; 2],
+) -> Option<[u32; 2]> {
+    if width == 0 || height == 0 || !rect.is_positive() || !rect.contains(pos) {
+        return None;
+    }
+    let offset = pos - rect.min;
+    Some([
+        ((f64::from(offset.x) / f64::from(rect.width()) * f64::from(width)) as u32).min(width - 1),
+        ((f64::from(offset.y) / f64::from(rect.height()) * f64::from(height)) as u32)
+            .min(height - 1),
+    ])
+}
+
+fn decode_screenshot(bytes: &[u8], max_side: u32) -> anyhow::Result<Screenshot> {
     let image = image::load_from_memory(bytes)?;
+    let source_size = [image.width(), image.height()];
     let image = if image.width().max(image.height()) > max_side {
         image.resize(max_side, max_side, image::imageops::FilterType::Triangle)
     } else {
@@ -496,7 +647,10 @@ fn decode_screenshot(bytes: &[u8], max_side: u32) -> anyhow::Result<ColorImage> 
     };
     let rgba = image.into_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
-    Ok(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+    Ok(Screenshot {
+        image: ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
+        source_size,
+    })
 }
 
 fn parse_server_address(address: &str) -> Result<String, &'static str> {
@@ -525,7 +679,37 @@ fn parse_server_address(address: &str) -> Result<String, &'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_screenshot, parse_file_offer, parse_server_address};
+    use super::{
+        SCREENSHOT_BUTTON_SIZE, ScreenshoterView, decode_screenshot, egui, parse_file_offer,
+        parse_server_address, screenshot_button, screenshot_pixel,
+    };
+
+    #[test]
+    fn screenshot_controls_have_the_same_fixed_size() {
+        egui::__run_test_ui(|ui| {
+            for (label, enabled) in [
+                ("Back", true),
+                ("Settings", true),
+                ("Refresh", true),
+                ("Click", false),
+            ] {
+                let button = screenshot_button(ui, label, enabled);
+                assert_eq!(button.rect.size(), egui::Vec2::from(SCREENSHOT_BUTTON_SIZE));
+                assert_eq!(button.enabled(), enabled);
+            }
+        });
+    }
+
+    #[test]
+    fn refresh_retains_target_unless_the_source_size_changes() {
+        let mut view = ScreenshoterView::default();
+        view.set_source_size([1920, 1080]);
+        view.target = Some([100, 200]);
+        view.set_source_size([1920, 1080]);
+        assert_eq!(view.target, Some([100, 200]));
+        view.set_source_size([1280, 720]);
+        assert_eq!(view.target, None);
+    }
 
     #[test]
     fn reads_file_offer_after_sse_keepalive() {
@@ -557,9 +741,42 @@ mod tests {
         let image = image::DynamicImage::new_rgba8(8, 4);
         let mut png = std::io::Cursor::new(Vec::new());
         image.write_to(&mut png, image::ImageFormat::Png).unwrap();
-        assert_eq!(decode_screenshot(png.get_ref(), 8).unwrap().size, [8, 4]);
-        assert_eq!(decode_screenshot(png.get_ref(), 4).unwrap().size, [4, 2]);
+        assert_eq!(
+            decode_screenshot(png.get_ref(), 8).unwrap().image.size,
+            [8, 4]
+        );
+        let resized = decode_screenshot(png.get_ref(), 4).unwrap();
+        assert_eq!(resized.image.size, [4, 2]);
+        assert_eq!(resized.source_size, [8, 4]);
         assert!(decode_screenshot(b"not an image", 4).is_err());
+    }
+
+    #[test]
+    fn click_maps_display_rect_to_original_pixels_and_stays_in_bounds() {
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(400.0, 200.0));
+        let source_size = [1920, 960];
+        assert_eq!(screenshot_pixel(rect, rect.min, source_size), Some([0, 0]));
+        assert_eq!(
+            screenshot_pixel(rect, rect.center(), source_size),
+            Some([960, 480])
+        );
+        assert_eq!(
+            screenshot_pixel(rect, rect.max, source_size),
+            Some([1919, 959])
+        );
+        assert_eq!(
+            screenshot_pixel(rect, egui::pos2(9.0, 20.0), source_size),
+            None
+        );
+        assert_eq!(screenshot_pixel(rect, rect.min, [0, 960]), None);
+        assert_eq!(
+            screenshot_pixel(
+                egui::Rect::from_min_max(rect.min, rect.min),
+                rect.min,
+                source_size
+            ),
+            None
+        );
     }
 
     #[test]
